@@ -1,0 +1,237 @@
+service: fish-api-microservice
+
+frameworkVersion: '3'
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: eu-central-1
+  stage: ${opt:stage, 'dev'}
+  deploymentBucket:
+    name: fishapi-${self:provider.stage}-deployment-bucket-${aws:accountId}
+    # The bucket is created by scripts/ensure-deployment-bucket.js before deployment
+  
+  environment:
+    STAGE: ${self:provider.stage}
+    DYNAMODB_TABLE_SPECIES: ${self:service}-species-${self:provider.stage}
+    DYNAMODB_TABLE_COUNTRY: ${self:service}-by-country-${self:provider.stage}
+    DYNAMODB_TABLE_FAO: ${self:service}-by-fao-${self:provider.stage}
+    DYNAMODB_TABLE_METADATA: ${self:service}-metadata-${self:provider.stage}
+    S3_DATA_BUCKET: ${self:service}-data-${self:provider.stage}
+    HUGGINGFACE_BASE_URL: https://huggingface.co/datasets/cboettig/fishbase
+  
+  iam:
+    role:
+      statements:
+        # DynamoDB permissions
+        - Effect: Allow
+          Action:
+            - dynamodb:Query
+            - dynamodb:Scan
+            - dynamodb:GetItem
+            - dynamodb:PutItem
+            - dynamodb:UpdateItem
+            - dynamodb:BatchWriteItem
+            - dynamodb:DeleteItem
+          Resource:
+            - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DYNAMODB_TABLE_SPECIES}
+            - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DYNAMODB_TABLE_SPECIES}/index/*
+            - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DYNAMODB_TABLE_COUNTRY}
+            - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DYNAMODB_TABLE_FAO}
+            - arn:aws:dynamodb:${self:provider.region}:*:table/${self:provider.environment.DYNAMODB_TABLE_METADATA}
+        
+        # S3 permissions for caching Parquet files
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+          Resource:
+            - arn:aws:s3:::${self:service}-data-${self:provider.stage}/*
+        
+        - Effect: Allow
+          Action:
+            - s3:ListBucket
+          Resource:
+            - arn:aws:s3:::${self:service}-data-${self:provider.stage}
+
+functions:
+  # Health check endpoint
+  health:
+    handler: src/functions/api/health.handler
+    events:
+      - httpApi:
+          path: /v1/health
+          method: get
+  
+  # Get species by scientific name
+  getSpecies:
+    handler: src/functions/api/get-species.handler
+    events:
+      - httpApi:
+          path: /v1/species/{scientificName}
+          method: get
+  
+  # Search species with filters
+  searchSpecies:
+    handler: src/functions/api/search-species.handler
+    events:
+      - httpApi:
+          path: /v1/species
+          method: get
+  
+  # Validate fish in location
+  validate:
+    handler: src/functions/api/validate.handler
+    events:
+      - httpApi:
+          path: /v1/validate
+          method: post
+  
+  # Get species by country
+  getByCountry:
+    handler: src/functions/api/get-by-country.handler
+    events:
+      - httpApi:
+          path: /v1/countries/{countryCode}/species
+          method: get
+  
+  # Get species by FAO area
+  getByFAO:
+    handler: src/functions/api/get-by-fao.handler
+    events:
+      - httpApi:
+          path: /v1/fao-areas/{areaCode}/species
+          method: get
+  
+  # Get API metadata
+  getMetadata:
+    handler: src/functions/api/get-metadata.handler
+    events:
+      - httpApi:
+          path: /v1/metadata
+          method: get
+  
+  # Sync function - runs manually only (data is static)
+  syncData:
+    handler: src/functions/sync/sync.handler
+    timeout: 900  # 15 minutes
+    memorySize: 3008  # 3GB
+    # No schedule - run manually via: serverless invoke --function syncData --stage dev
+  
+  # Sync SeaLife (Cephalopod) data from WoRMS API
+  syncSeaLife:
+    handler: src/functions/sync/sync-sealife.handler
+    timeout: 600  # 10 minutes (AI enhancement takes time)
+    memorySize: 512  # 512MB
+    environment:
+      ENABLE_ENHANCEMENT: ${env:ENABLE_ENHANCEMENT, 'true'}  # Set to 'false' to skip AI enhancement
+      OPENAI_API_KEY: ${env:OPENAI_API_KEY, ''}  # Required if ENABLE_ENHANCEMENT=true
+    # No schedule - run manually via: serverless invoke --function syncSeaLife --stage dev
+
+resources:
+  Resources:
+    # Main species table
+    FishSpeciesTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.DYNAMODB_TABLE_SPECIES}
+        BillingMode: PAY_PER_REQUEST  # On-demand pricing
+        AttributeDefinitions:
+          - AttributeName: scientific_name
+            AttributeType: S
+          - AttributeName: spec_code
+            AttributeType: N
+        KeySchema:
+          - AttributeName: scientific_name
+            KeyType: HASH
+        GlobalSecondaryIndexes:
+          - IndexName: spec_code-index
+            KeySchema:
+              - AttributeName: spec_code
+                KeyType: HASH
+            Projection:
+              ProjectionType: ALL
+        StreamSpecification:
+          StreamViewType: NEW_AND_OLD_IMAGES
+        PointInTimeRecoverySpecification:
+          PointInTimeRecoveryEnabled: true
+    
+    # Country index table
+    FishByCountryTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.DYNAMODB_TABLE_COUNTRY}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: country_code
+            AttributeType: S
+          - AttributeName: scientific_name
+            AttributeType: S
+        KeySchema:
+          - AttributeName: country_code
+            KeyType: HASH
+          - AttributeName: scientific_name
+            KeyType: RANGE
+    
+    # FAO area index table
+    FishByFAOTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.DYNAMODB_TABLE_FAO}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: fao_area
+            AttributeType: N
+          - AttributeName: scientific_name
+            AttributeType: S
+        KeySchema:
+          - AttributeName: fao_area
+            KeyType: HASH
+          - AttributeName: scientific_name
+            KeyType: RANGE
+    
+    # Metadata table
+    SyncMetadataTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:provider.environment.DYNAMODB_TABLE_METADATA}
+        BillingMode: PAY_PER_REQUEST
+        AttributeDefinitions:
+          - AttributeName: sync_id
+            AttributeType: S
+        KeySchema:
+          - AttributeName: sync_id
+            KeyType: HASH
+    
+    # S3 bucket for caching Parquet files
+    DataBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:service}-data-${self:provider.stage}
+        LifecycleConfiguration:
+          Rules:
+            - Id: DeleteOldParquetFiles
+              Status: Enabled
+              ExpirationInDays: 30  # Delete files older than 30 days
+
+plugins:
+  - serverless-esbuild
+  - serverless-offline
+
+custom:
+  esbuild:
+    bundle: true
+    minify: false
+    sourcemap: true
+    exclude:
+      - aws-sdk
+    target: node20
+    define:
+      require.resolve: undefined
+    platform: node
+    concurrency: 10
+  
+  serverless-offline:
+    httpPort: 3000
+    noPrependStageInUrl: true
+
