@@ -49,3 +49,12 @@ data/**/*.json
 .temp/
 tmp/
 .checkpoints/
+
+# Scripts (ignore all scripts recursively)
+/scripts/
+
+# Docs (ignore all documentation recursively)
+/docs/
+
+# Data (redundant but explicit - already covered by data/ above)
+data/*
